@@ -41,7 +41,7 @@ change session state. It only reads the turn transcript and delivers text advice
 |---|---|---|
 | Context model | Long-lived advisor agent with self-compaction | Stateless per-turn via `ctx.llm.complete()` |
 | Turn detection | Native `turn_end` event | `post_llm_call` hook (fires once per turn, carries full history) |
-| Advice delivery | `pi.sendMessage()` with steer + triggerTurn | `ctx.inject_message()` (CLI only) |
+| Advice delivery | `pi.sendMessage()` with steer + triggerTurn | `ctx.inject_message(session_key=…)` into the reviewed session (needs `allow_gateway_injection`) |
 | Catch-up block | Stalls primary with exponential backoff while advisor settles | **Not available** — the plugin schedules review work after Hermes invokes its synchronous hook |
 | Slash command | `/advisor on\|off\|status` | Same plus `/advisor model`, `/advisor provider`, `/advisor providers`, `/advisor models`, `/advisor test` |
 
@@ -160,6 +160,27 @@ If the advisor inherits the primary model (no `/advisor model` or
 The trust gate is resolved per-call, so config changes take effect on the next
 turn without restarting.
 
+### Advice delivery (gateway injection)
+
+Plugin hooks run in the gateway for every local surface (classic CLI, TUI,
+Desktop) and for messaging chats, so delivering advice is a gateway injection,
+which Hermes denies by default. Grant it:
+
+```yaml
+plugins:
+  entries:
+    advisor:
+      allow_gateway_injection: true
+```
+
+Without it, `ctx.inject_message()` returns `False` and deliverable advice is
+only logged. Advice is addressed to the reviewed session by its route key,
+captured when the turn ends; the plugin never injects key-less, because from
+the review worker thread the gateway would pick whichever classic CLI session is
+attached rather than the reviewed one. Advice for a session that crossed a
+boundary while its review was running (`/new`, reset, or the session being
+finalized) is dropped instead of reaching the next conversation.
+
 ### Advisor model
 
 By default, the advisor uses the same model as the main agent. Override at
@@ -210,7 +231,8 @@ gives responsive primary work with a capable second opinion on every turn.
 
 ### Project guidance (WATCHDOG.md)
 
-If a `WATCHDOG.md` file exists in the working directory, its contents are
+If a `WATCHDOG.md` file exists in the reviewed session's working directory
+(`ctx.session_cwd()`, not the gateway's own cwd), its contents are
 appended to the advisor's system prompt as advisor-only review guidance. This
 lets you tune what the advisor watches for — project-specific traps, style
 rules, recurring pitfalls — without touching the main agent's prompt.
@@ -258,9 +280,10 @@ What a user should know before installing (catalog rule 13):
 
 ## Caveats
 
-- **`inject_message` is CLI only.** On Telegram, Discord, or other gateway
-  platforms, deliverable advice is logged but not injected into the
-  conversation. Held concerns remain visible through `/advisor status`.
+- **Delivery needs `allow_gateway_injection`.** See
+  [Advice delivery](#advice-delivery-gateway-injection). An injected note is a
+  user-role message, so it starts a turn in the reviewed session; that turn is
+  not reviewed again, so advice cannot cascade.
 - **No catch-up block.** The hook schedules review work and immediately returns.
   Advice is injected whenever the background review completes. If Hermes exits
   while a review is still running after the one-second shutdown grace period,
