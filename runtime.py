@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 ADVISOR_NO_REVIEW = "ADVISOR_NO_REVIEW"
 WATCHDOG_FILENAME = "WATCHDOG.md"
 REVIEW_TIMEOUT_SECONDS = 90
+# Prefix of every injected advice message; turns it starts are not re-reviewed.
+ADVICE_HEADER = "\u25c6 Advisor review"
 SHUTDOWN_GRACE_SECONDS = 1.0
 
 
@@ -38,6 +40,12 @@ class AdvisorRuntime:
         self._state_lock = threading.RLock()
         self.state = self._load_state()
         self._session_states: dict[str, AdvisorState] = {}
+        # Per session ID, how many boundaries (/new, reset, finalize) it has
+        # crossed. A review whose turn predates the latest boundary is dropped:
+        # the gateway keeps a chat's route key across /new and would deliver it
+        # to the new conversation. A resumed session (same ID, finalized when
+        # its last viewer closed) gets fresh turns at the new generation.
+        self._session_generations: dict[str, int] = {}
 
         # Current turn tracking — populated from post_llm_call kwargs
         self.last_turn_key: tuple[str, str] | None = None
@@ -182,6 +190,18 @@ class AdvisorRuntime:
         if not conversation_history:
             return
 
+        # A turn started by our own advice is not reviewed on its own (no
+        # advisor -> primary -> advisor cascade); the next user turn's review
+        # still sees it in conversation_history.
+        if (user_message or "").startswith(ADVICE_HEADER):
+            return
+
+        from hermes_cli.plugin_session import session_key as current_session_key
+
+        sid = session_id or "default"
+        with self._state_lock:
+            generation = self._session_generations.get(sid, 0)
+
         logger.debug(
             "Advisor: turn %s complete, user=%s, model=%s, msgs=%d",
             turn_id,
@@ -192,12 +212,15 @@ class AdvisorRuntime:
 
         self._enqueue_review(
             TurnDelta(
-                session_id=session_id or "default",
+                session_id=sid,
                 turn_id=turn_id or "",
                 user_message=user_message or "",
                 assistant_response=assistant_response or "",
                 conversation_history=list(conversation_history),
                 model=model or "",
+                session_key=current_session_key(),
+                cwd=self.ctx.session_cwd(),
+                generation=generation,
             )
         )
 
@@ -258,6 +281,7 @@ class AdvisorRuntime:
                 model=turn.model,
                 turn_id=turn.turn_id,
                 session_id=turn.session_id,
+                cwd=turn.cwd,
             )
         except Exception as exc:
             logger.warning("Advisor review failed for turn %s: %s", turn.turn_id, exc)
@@ -266,10 +290,28 @@ class AdvisorRuntime:
         if not advice_list:
             logger.debug("Advisor: nothing to deliver for turn %s", turn.turn_id)
             return
-        self._deliver_advice(advice_list)
+        with self._state_lock:
+            stale = self._session_generations.get(turn.session_id, 0) != turn.generation
+        if stale:
+            logger.info(
+                "Advisor: dropped %d item(s) for turn %s: session %s ended before the review finished.",
+                len(advice_list), turn.turn_id, turn.session_id,
+            )
+            return
+        self._deliver_advice(advice_list, turn.session_key)
 
-    def on_session_finalize(self, **_kwargs) -> None:
-        """Give an in-flight review a small, fixed shutdown grace period."""
+    def _cross_boundary(self, session_id: str | None) -> None:
+        if session_id:
+            with self._state_lock:
+                self._session_generations[session_id] = self._session_generations.get(session_id, 0) + 1
+
+    def on_session_reset(self, *, old_session_id: str | None = None, **_kwargs) -> None:
+        """Gateway /new: the chat keeps its route key under a new session ID."""
+        self._cross_boundary(old_session_id)
+
+    def on_session_finalize(self, *, session_id: str | None = None, **_kwargs) -> None:
+        """Invalidate in-flight reviews, then give one a small, fixed shutdown grace period."""
+        self._cross_boundary(session_id)
         if not self._idle.wait(SHUTDOWN_GRACE_SECONDS):
             logger.info(
                 "Advisor: review still running after %.1fs shutdown grace; "
@@ -292,6 +334,7 @@ class AdvisorRuntime:
         model: str,
         turn_id: str,
         session_id: str,
+        cwd: str,
     ) -> list[Advice]:
         """Build the prompt, call the advisor model, parse the result."""
 
@@ -303,7 +346,7 @@ class AdvisorRuntime:
                 user_message=user_message,
                 assistant_response=assistant_response,
                 conversation_history=conversation_history,
-                cwd=os.getcwd(),
+                cwd=cwd,
                 review_state=review_state,
             )
             advisor_model = self.state.model
@@ -344,11 +387,11 @@ class AdvisorRuntime:
         # Base system prompt
         system_prompt = ADVISOR_SYSTEM_PROMPT
 
-        # Append WATCHDOG.md if present
-        watchdog_path = Path(cwd) / WATCHDOG_FILENAME
-        if watchdog_path.exists():
+        # Append WATCHDOG.md if present in the reviewed session's directory
+        watchdog_path = Path(cwd) / WATCHDOG_FILENAME if cwd else None
+        if watchdog_path is not None and watchdog_path.exists():
             try:
-                wd_content = watchdog_path.read_text().strip()
+                wd_content = watchdog_path.read_text(encoding="utf-8").strip()
                 if wd_content:
                     system_prompt += (
                         f"\n\nEspecially pay attention to:\n"
@@ -465,13 +508,20 @@ class AdvisorRuntime:
 
     # ── deliver advice back to the conversation ──────────────────────────
 
-    def _deliver_advice(self, advice_list: list[Advice]):
-        """Inject advice into the active conversation.
+    def _deliver_advice(self, advice_list: list[Advice], session_key: str):
+        """Inject advice into the reviewed session, addressed by its route key.
 
-        Uses ctx.inject_message() (CLI only). In gateway mode, falls back
-        to logging so the user can check /advisor status.
+        Never injects key-less: from the worker thread the gateway would pick
+        whichever classic CLI session is attached, not the reviewed one.
+        Needs ``plugins.entries.advisor.allow_gateway_injection: true``.
         """
         if not advice_list:
+            return
+        if not session_key:
+            logger.warning(
+                "Advisor: %d item(s) not injected: the reviewed turn had no session key.",
+                len(advice_list),
+            )
             return
 
         lines = []
@@ -479,15 +529,15 @@ class AdvisorRuntime:
             lines.append(f"{a.tag()} {a.note}")
 
         advisory_text = "\n".join(lines)
-        full_msg = f"\u25c6 Advisor review\n\n{advisory_text}"
+        full_msg = f"{ADVICE_HEADER}\n\n{advisory_text}"
 
-        ok = self.ctx.inject_message(full_msg, role="user")
+        ok = self.ctx.inject_message(full_msg, role="user", session_key=session_key)
         if ok:
-            logger.info("Advisor: injected %d item(s) into conversation", len(advice_list))
+            logger.info("Advisor: injected %d item(s) into session %s", len(advice_list), session_key)
         else:
-            logger.info(
-                "Advisor: %d item(s) not injected because CLI delivery is unavailable.",
-                len(advice_list),
+            logger.warning(
+                "Advisor: %d item(s) not injected into session %s (see the inject_message warning).",
+                len(advice_list), session_key,
             )
 
     # ── interactive model selector ───────────────────────────────────────
@@ -535,7 +585,7 @@ class AdvisorRuntime:
 
     # ── slash command ─────────────────────────────────────────────────────
 
-    def handle_command(self, args: str) -> str | None:
+    def handle_command(self, args: str, session_key: str = "") -> str | None:
         """Handle /advisor [on|off|status|model|provider|providers|models|test].
 
         Keywords match case-insensitively; values (model names, provider
@@ -614,7 +664,7 @@ class AdvisorRuntime:
             if m:
                 sev = Severity(m.group(1).lower())
                 note = m.group(2).strip()
-                self._deliver_advice([Advice(note=note, severity=sev)])
+                self._deliver_advice([Advice(note=note, severity=sev)], session_key)
                 return f"Advisor: delivered test {sev.value}."
             return "Usage: /advisor test <nit|concern|blocker> <note>"
 
