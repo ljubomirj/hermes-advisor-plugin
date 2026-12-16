@@ -76,6 +76,9 @@ class TurnDelta:
     # Gateway route key of the reviewed session, captured on the hook's thread:
     # the review worker thread has no session context of its own.
     session_key: str = ""
+    # The session's boundary generation when the turn ended; a finalize or
+    # reset in between bumps it and makes this review's advice stale.
+    generation: int = 0
 
 
 @dataclass

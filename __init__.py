@@ -25,6 +25,7 @@ def register(ctx):
     # conversation_history, model, session_id, task_id, platform.
     ctx.register_hook("post_llm_call", _on_post_llm_call)
     ctx.register_hook("on_session_finalize", _on_session_finalize)
+    ctx.register_hook("on_session_reset", _on_session_reset)
 
     # Register the /advisor slash command
     ctx.register_command(
@@ -63,6 +64,13 @@ def _on_session_finalize(**kwargs):
     runtime = _get_runtime()
     if runtime is not None:
         runtime.on_session_finalize(**kwargs)
+
+
+def _on_session_reset(**kwargs):
+    """Drop late advice for the conversation /new just ended."""
+    runtime = _get_runtime()
+    if runtime is not None:
+        runtime.on_session_reset(**kwargs)
 
 
 def _handle_advisor(args: str, session_key: str = "") -> str | None:

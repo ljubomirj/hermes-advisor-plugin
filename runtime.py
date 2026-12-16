@@ -40,6 +40,12 @@ class AdvisorRuntime:
         self._state_lock = threading.RLock()
         self.state = self._load_state()
         self._session_states: dict[str, AdvisorState] = {}
+        # Per session ID, how many boundaries (/new, reset, finalize) it has
+        # crossed. A review whose turn predates the latest boundary is dropped:
+        # the gateway keeps a chat's route key across /new and would deliver it
+        # to the new conversation. A resumed session (same ID, finalized when
+        # its last viewer closed) gets fresh turns at the new generation.
+        self._session_generations: dict[str, int] = {}
 
         # Current turn tracking — populated from post_llm_call kwargs
         self.last_turn_key: tuple[str, str] | None = None
@@ -192,6 +198,10 @@ class AdvisorRuntime:
 
         from hermes_cli.plugin_session import session_key as current_session_key
 
+        sid = session_id or "default"
+        with self._state_lock:
+            generation = self._session_generations.get(sid, 0)
+
         logger.debug(
             "Advisor: turn %s complete, user=%s, model=%s, msgs=%d",
             turn_id,
@@ -202,13 +212,14 @@ class AdvisorRuntime:
 
         self._enqueue_review(
             TurnDelta(
-                session_id=session_id or "default",
+                session_id=sid,
                 turn_id=turn_id or "",
                 user_message=user_message or "",
                 assistant_response=assistant_response or "",
                 conversation_history=list(conversation_history),
                 model=model or "",
                 session_key=current_session_key(),
+                generation=generation,
             )
         )
 
@@ -277,10 +288,28 @@ class AdvisorRuntime:
         if not advice_list:
             logger.debug("Advisor: nothing to deliver for turn %s", turn.turn_id)
             return
+        with self._state_lock:
+            stale = self._session_generations.get(turn.session_id, 0) != turn.generation
+        if stale:
+            logger.info(
+                "Advisor: dropped %d item(s) for turn %s: session %s ended before the review finished.",
+                len(advice_list), turn.turn_id, turn.session_id,
+            )
+            return
         self._deliver_advice(advice_list, turn.session_key)
 
-    def on_session_finalize(self, **_kwargs) -> None:
-        """Give an in-flight review a small, fixed shutdown grace period."""
+    def _cross_boundary(self, session_id: str | None) -> None:
+        if session_id:
+            with self._state_lock:
+                self._session_generations[session_id] = self._session_generations.get(session_id, 0) + 1
+
+    def on_session_reset(self, *, old_session_id: str | None = None, **_kwargs) -> None:
+        """Gateway /new: the chat keeps its route key under a new session ID."""
+        self._cross_boundary(old_session_id)
+
+    def on_session_finalize(self, *, session_id: str | None = None, **_kwargs) -> None:
+        """Invalidate in-flight reviews, then give one a small, fixed shutdown grace period."""
+        self._cross_boundary(session_id)
         if not self._idle.wait(SHUTDOWN_GRACE_SECONDS):
             logger.info(
                 "Advisor: review still running after %.1fs shutdown grace; "
