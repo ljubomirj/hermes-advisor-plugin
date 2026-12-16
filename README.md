@@ -268,8 +268,15 @@ What a user should know before installing (catalog rule 13):
   Hermes's own route (`ctx.llm.complete()`), billed to the provider that serves
   the advisor model — by default the same one as the primary agent. No other
   network calls, no telemetry, no usage reporting.
-- **Reads.** The full turn transcript handed to the `post_llm_call` hook, plus
-  this plugin's own state file. Nothing outside the plugin's data directory.
+- **Reads.** The full turn transcript handed to the `post_llm_call` hook, this
+  plugin's own state files, and `WATCHDOG.md` in the reviewed session's working
+  directory when one exists. Its contents go to the advisor model's provider as
+  part of the review prompt. Nothing else outside the plugin's data directory.
+- **Starts primary turns.** With `allow_gateway_injection` granted, each
+  delivered note is injected into the reviewed session as a user-role message,
+  which starts (or queues) a turn of the primary agent on the primary model,
+  billed like any other turn, and on messaging platforms the reply is sent to
+  the chat. Notes that start a turn this way are not reviewed again.
 - **No shell, no file writes outside its state.** The advisor model produces
   text only: it never calls tools, edits files or changes session state.
 - **Background work.** One worker thread per process reviews turns; it is a
