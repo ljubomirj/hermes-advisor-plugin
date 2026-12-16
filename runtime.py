@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 ADVISOR_NO_REVIEW = "ADVISOR_NO_REVIEW"
 WATCHDOG_FILENAME = "WATCHDOG.md"
 REVIEW_TIMEOUT_SECONDS = 90
+# Prefix of every injected advice message; turns it starts are not re-reviewed.
+ADVICE_HEADER = "\u25c6 Advisor review"
 SHUTDOWN_GRACE_SECONDS = 1.0
 
 
@@ -182,6 +184,14 @@ class AdvisorRuntime:
         if not conversation_history:
             return
 
+        # A turn started by our own advice is not reviewed on its own (no
+        # advisor -> primary -> advisor cascade); the next user turn's review
+        # still sees it in conversation_history.
+        if (user_message or "").startswith(ADVICE_HEADER):
+            return
+
+        from hermes_cli.plugin_session import session_key as current_session_key
+
         logger.debug(
             "Advisor: turn %s complete, user=%s, model=%s, msgs=%d",
             turn_id,
@@ -198,6 +208,7 @@ class AdvisorRuntime:
                 assistant_response=assistant_response or "",
                 conversation_history=list(conversation_history),
                 model=model or "",
+                session_key=current_session_key(),
             )
         )
 
@@ -266,7 +277,7 @@ class AdvisorRuntime:
         if not advice_list:
             logger.debug("Advisor: nothing to deliver for turn %s", turn.turn_id)
             return
-        self._deliver_advice(advice_list)
+        self._deliver_advice(advice_list, turn.session_key)
 
     def on_session_finalize(self, **_kwargs) -> None:
         """Give an in-flight review a small, fixed shutdown grace period."""
@@ -465,13 +476,20 @@ class AdvisorRuntime:
 
     # ── deliver advice back to the conversation ──────────────────────────
 
-    def _deliver_advice(self, advice_list: list[Advice]):
-        """Inject advice into the active conversation.
+    def _deliver_advice(self, advice_list: list[Advice], session_key: str):
+        """Inject advice into the reviewed session, addressed by its route key.
 
-        Uses ctx.inject_message() (CLI only). In gateway mode, falls back
-        to logging so the user can check /advisor status.
+        Never injects key-less: from the worker thread the gateway would pick
+        whichever classic CLI session is attached, not the reviewed one.
+        Needs ``plugins.entries.advisor.allow_gateway_injection: true``.
         """
         if not advice_list:
+            return
+        if not session_key:
+            logger.warning(
+                "Advisor: %d item(s) not injected: the reviewed turn had no session key.",
+                len(advice_list),
+            )
             return
 
         lines = []
@@ -479,15 +497,15 @@ class AdvisorRuntime:
             lines.append(f"{a.tag()} {a.note}")
 
         advisory_text = "\n".join(lines)
-        full_msg = f"\u25c6 Advisor review\n\n{advisory_text}"
+        full_msg = f"{ADVICE_HEADER}\n\n{advisory_text}"
 
-        ok = self.ctx.inject_message(full_msg, role="user")
+        ok = self.ctx.inject_message(full_msg, role="user", session_key=session_key)
         if ok:
-            logger.info("Advisor: injected %d item(s) into conversation", len(advice_list))
+            logger.info("Advisor: injected %d item(s) into session %s", len(advice_list), session_key)
         else:
-            logger.info(
-                "Advisor: %d item(s) not injected because CLI delivery is unavailable.",
-                len(advice_list),
+            logger.warning(
+                "Advisor: %d item(s) not injected into session %s (see the inject_message warning).",
+                len(advice_list), session_key,
             )
 
     # ── interactive model selector ───────────────────────────────────────
@@ -535,7 +553,7 @@ class AdvisorRuntime:
 
     # ── slash command ─────────────────────────────────────────────────────
 
-    def handle_command(self, args: str) -> str | None:
+    def handle_command(self, args: str, session_key: str = "") -> str | None:
         """Handle /advisor [on|off|status|model|provider|providers|models|test].
 
         Keywords match case-insensitively; values (model names, provider
@@ -614,7 +632,7 @@ class AdvisorRuntime:
             if m:
                 sev = Severity(m.group(1).lower())
                 note = m.group(2).strip()
-                self._deliver_advice([Advice(note=note, severity=sev)])
+                self._deliver_advice([Advice(note=note, severity=sev)], session_key)
                 return f"Advisor: delivered test {sev.value}."
             return "Usage: /advisor test <nit|concern|blocker> <note>"
 

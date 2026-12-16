@@ -73,6 +73,9 @@ class TurnDelta:
     assistant_response: str
     conversation_history: list  # full message list
     model: str
+    # Gateway route key of the reviewed session, captured on the hook's thread:
+    # the review worker thread has no session context of its own.
+    session_key: str = ""
 
 
 @dataclass
