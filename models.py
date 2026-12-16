@@ -76,6 +76,9 @@ class TurnDelta:
     # Gateway route key of the reviewed session, captured on the hook's thread:
     # the review worker thread has no session context of its own.
     session_key: str = ""
+    # Working directory of the reviewed session (``ctx.session_cwd()``), where
+    # WATCHDOG.md is looked up; the gateway's own cwd is shared by all sessions.
+    cwd: str = ""
     # The session's boundary generation when the turn ended; a finalize or
     # reset in between bumps it and makes this review's advice stale.
     generation: int = 0

@@ -219,6 +219,7 @@ class AdvisorRuntime:
                 conversation_history=list(conversation_history),
                 model=model or "",
                 session_key=current_session_key(),
+                cwd=self.ctx.session_cwd(),
                 generation=generation,
             )
         )
@@ -280,6 +281,7 @@ class AdvisorRuntime:
                 model=turn.model,
                 turn_id=turn.turn_id,
                 session_id=turn.session_id,
+                cwd=turn.cwd,
             )
         except Exception as exc:
             logger.warning("Advisor review failed for turn %s: %s", turn.turn_id, exc)
@@ -332,6 +334,7 @@ class AdvisorRuntime:
         model: str,
         turn_id: str,
         session_id: str,
+        cwd: str,
     ) -> list[Advice]:
         """Build the prompt, call the advisor model, parse the result."""
 
@@ -343,7 +346,7 @@ class AdvisorRuntime:
                 user_message=user_message,
                 assistant_response=assistant_response,
                 conversation_history=conversation_history,
-                cwd=os.getcwd(),
+                cwd=cwd,
                 review_state=review_state,
             )
             advisor_model = self.state.model
@@ -384,11 +387,11 @@ class AdvisorRuntime:
         # Base system prompt
         system_prompt = ADVISOR_SYSTEM_PROMPT
 
-        # Append WATCHDOG.md if present
-        watchdog_path = Path(cwd) / WATCHDOG_FILENAME
-        if watchdog_path.exists():
+        # Append WATCHDOG.md if present in the reviewed session's directory
+        watchdog_path = Path(cwd) / WATCHDOG_FILENAME if cwd else None
+        if watchdog_path is not None and watchdog_path.exists():
             try:
-                wd_content = watchdog_path.read_text().strip()
+                wd_content = watchdog_path.read_text(encoding="utf-8").strip()
                 if wd_content:
                     system_prompt += (
                         f"\n\nEspecially pay attention to:\n"
