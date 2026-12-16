@@ -36,6 +36,9 @@ agent, so it is reserved for advice worth a turn:
 - **Asides** are queued per session and attached to its next turn through
   `pre_llm_call` as context. An interrupting review carries the queued asides
   with it.
+- **Explicit tags only.** A note is a line that starts with `[NIT]`,
+  `[CONCERN]` or `[BLOCKER]` (optionally after a list bullet). A tag quoted
+  inside a sentence, untagged prose and `nothing to flag` are silence.
 - **No repeats.** A note already given in the session is dropped unless it comes
   back at a higher severity, and the reviewer is shown the session's recent
   advice so it does not repeat itself. At most 4 non-blocker notes per review.

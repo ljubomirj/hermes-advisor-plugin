@@ -102,53 +102,40 @@ def note_key(note: str) -> str:
     return re.sub(r"[\W_]+", " ", unicodedata.normalize("NFKC", note).casefold()).strip()
 
 
+# A note is a line that STARTS with an uppercase severity tag (optionally after
+# a list bullet): "[CONCERN] ...", "- [NIT]: ...". A tag quoted inside a
+# sentence ("No [BLOCKER] found") is not a note.
+_NOTE_LINE = re.compile(r"^(?:[-*•]\s+)?\[(NIT|CONCERN|BLOCKER)\]\s*:?\s*(.*)$")
+
+
 def parse_review(text: str) -> list[Advice]:
-    """Parse a review into advice; ``nothing to flag`` or empty text is silence."""
-    if not text or not text.strip():
-        return []
+    """Parse a review into advice: only explicitly tagged lines count.
 
-    text = text.strip()
-
-    # Check for silence signal
-    if "nothing to flag" in text.lower():
-        return []
-
+    Untagged text (including ``nothing to flag`` and unstructured prose) is
+    silence: a delivered concern starts a primary turn, so a reply that does not
+    follow the output contract must cost nothing.
+    """
     parsed: list[Advice] = []
-
-    for line in text.split("\n"):
-        line = line.strip()
-        if not line:
+    for line in (text or "").splitlines():
+        match = _NOTE_LINE.match(line.strip())
+        if match is None:
             continue
-        for sev in Severity:
-            tag = f"[{sev.value.upper()}]"
-            if tag in line:
-                note = line.replace(tag, "").strip().strip(":").strip()
-                if note and is_malformed_note(note):
-                    logger.warning(
-                        "Advisor: dropping malformed %s note (%d chars): %.120s",
-                        sev.value,
-                        len(note),
-                        note,
-                    )
-                elif note:
-                    parsed.append(Advice(note=note, severity=sev))
-                break
+        sev = Severity(match.group(1).lower())
+        note = match.group(2).strip()
+        if not note:
+            continue
+        if is_malformed_note(note):
+            logger.warning(
+                "Advisor: dropping malformed %s note (%d chars): %.120s",
+                sev.value,
+                len(note),
+                note,
+            )
+            continue
+        parsed.append(Advice(note=note, severity=sev))
 
-    if not parsed:
-        # Unstructured response — a prose reply with substance is a concern,
-        # but leaked tool-call or structured output is machine noise, not
-        # advice. Drop it so a bad review costs silence, not context.
-        if len(text) > 20:
-            if is_malformed_note(text):
-                logger.warning(
-                    "Advisor: dropping malformed unstructured review "
-                    "(%d chars): %.120s",
-                    len(text),
-                    text,
-                )
-            else:
-                parsed.append(Advice(note=text, severity=Severity.CONCERN))
-
+    if not parsed and text and text.strip() and "nothing to flag" not in text.lower():
+        logger.info("Advisor: dropping untagged review (%d chars): %.120s", len(text), text.strip())
     return parsed
 
 
