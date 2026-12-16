@@ -23,6 +23,7 @@ def register(ctx):
     # Register the post_llm_call hook — fires once per turn at completion.
     # Kwargs include: turn_id, user_message, assistant_response,
     # conversation_history, model, session_id, task_id, platform.
+    ctx.register_hook("pre_llm_call", _on_pre_llm_call)
     ctx.register_hook("post_llm_call", _on_post_llm_call)
     ctx.register_hook("on_session_finalize", _on_session_finalize)
     ctx.register_hook("on_session_reset", _on_session_reset)
@@ -49,6 +50,14 @@ def register(ctx):
 
     logger.info("Advisor plugin registered (state=%s)",
                 "enabled" if _runtime.state.enabled else "disabled")
+
+
+def _on_pre_llm_call(**kwargs):
+    """Hook: attach pending asides to the session's next turn."""
+    runtime = _get_runtime()
+    if runtime is None:
+        return None
+    return runtime.on_pre_llm_call(**kwargs)
 
 
 def _on_post_llm_call(**kwargs):

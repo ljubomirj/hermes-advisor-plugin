@@ -23,14 +23,26 @@ Advice uses three severity levels:
 
 | Tag | Meaning | Delivery |
 |---|---|---|
-| `[NIT]` | Non-urgent cleanup, missed opportunity | Injected immediately |
-| `[CONCERN]` | Wrong direction, fragile approach, missing constraint | Held for reconfirmation |
-| `[BLOCKER]` | Fundamentally unsound path | Held for reconfirmation |
+| `[NIT]` | Non-urgent cleanup, missed opportunity | Aside: attached to the session's next turn, starts no turn |
+| `[CONCERN]` | Wrong direction, fragile approach, missing constraint | Injected at once (starts a turn); an aside during the cooldown |
+| `[BLOCKER]` | Fundamentally unsound path | Always injected at once |
 
-Concerns and blockers are held across turns. On the next review, the advisor
-sees them again in a reconfirmation preamble. If the advisor stays silent about
-a previously held item, it is considered resolved and dropped. This prevents
-stale advice from cluttering the conversation.
+Delivery follows oh-my-pi's advisor. An injection starts a turn of the primary
+agent, so it is reserved for advice worth a turn:
+
+- **Cooldown.** After a concern or blocker is injected, the next 3 completed
+  primary turns downgrade further concerns to asides (blockers stay exempt).
+  Downgraded concerns are not dropped: they reach the agent with the next turn.
+- **Asides** are queued per session and attached to its next turn through
+  `pre_llm_call` as context. An interrupting review carries the queued asides
+  with it.
+- **No repeats.** A note already given in the session is dropped unless it comes
+  back at a higher severity, and the reviewer is shown the session's recent
+  advice so it does not repeat itself. At most 4 non-blocker notes per review.
+
+"At once" means when the background review finishes, after the turn it reviews:
+the advisor cannot stop an action inside that turn. It shapes what the agent
+does next; it is not a pre-execution gate.
 
 The advisor is **not** an executor. It cannot edit files, run commands, or
 change session state. It only reads the turn transcript and delivers text advice.
@@ -55,9 +67,7 @@ count, memory use, and stale-review backlog.
 The model call still has a 90-second timeout, but that timeout applies to the
 background worker, not turn finalization. On process shutdown the plugin waits
 at most one second for a fast in-flight review; the daemon worker is then
-allowed to end with the process. Advice is injected when the review completes.
-The hold-and-reconfirm pattern means concerns are never delivered on first
-emission, only after a later review raises the same normalized note again.
+allowed to end with the process. Advice is delivered when the review completes.
 
 ## Installation
 
@@ -218,9 +228,10 @@ Check what's available:
 ```
 
 Model/provider settings persist in `$HERMES_HOME/advisor/state.json`, scoped to
-the active profile. Held concerns and blockers are stored under
-`$HERMES_HOME/advisor/sessions/`, scoped to the conversation. Existing
-package-local settings are read once and migrated.
+the active profile. Per-session delivery state (queued asides, the cooldown,
+advice already given) is kept in memory and cleared at the session's boundaries
+(`/new`, reset, finalize) and on `/advisor off`. Existing package-local
+settings are read once and migrated.
 
 **Real-world setup (author's daily driver):** the primary agent runs
 **DeepSeek-V4-Flash** with `thinking=high` and the advisor runs
@@ -243,7 +254,7 @@ rules, recurring pitfalls — without touching the main agent's prompt.
 /advisor          — show status
 /advisor on       — enable automatic per-turn review
 /advisor off      — disable (persisted)
-/advisor status   — current state, model, provider, held notes
+/advisor status   — current state, model, provider, queued asides
 /advisor model <name>     — set advisor model
 /advisor provider <name>  — set advisor provider
 /advisor config           — same as /advisor status
@@ -272,18 +283,20 @@ What a user should know before installing (catalog rule 13):
   plugin's own state files, and `WATCHDOG.md` in the reviewed session's working
   directory when one exists. Its contents go to the advisor model's provider as
   part of the review prompt. Nothing else outside the plugin's data directory.
-- **Starts primary turns.** With `allow_gateway_injection` granted, each
-  delivered note is injected into the reviewed session as a user-role message,
-  which starts (or queues) a turn of the primary agent on the primary model,
-  billed like any other turn, and on messaging platforms the reply is sent to
-  the chat. Notes that start a turn this way are not reviewed again.
+- **Starts primary turns.** With `allow_gateway_injection` granted, an
+  interrupting review (a concern outside the cooldown, or a blocker) is injected
+  into the reviewed session as a user-role message, which starts (or queues) a
+  turn of the primary agent on the primary model, billed like any other turn;
+  on messaging platforms the reply is sent to the chat. Turns started this way
+  are not reviewed again. Asides start no turn: they are added as context to
+  the session's next turn.
 - **No shell, no file writes outside its state.** The advisor model produces
   text only: it never calls tools, edits files or changes session state.
 - **Background work.** One worker thread per process reviews turns; it is a
   daemon and is given a one-second grace period at shutdown.
-- **State.** `$HERMES_HOME/advisor/state.json` (per profile): enabled flag,
-  advisor provider/model, and the held notes used by the hold-and-reconfirm
-  rule. No credentials — the advisor model's credentials stay in Hermes.
+- **State.** `$HERMES_HOME/advisor/state.json` (per profile): enabled flag and
+  advisor provider/model. Per-session delivery state stays in memory. No
+  credentials — the advisor model's credentials stay in Hermes.
 
 ## Caveats
 
@@ -311,18 +324,17 @@ What a user should know before installing (catalog rule 13):
 
 ### Advisor stuck on an old issue
 
-If the advisor keeps flagging something you've already addressed (like a stale
-`[BLOCKER]` or `[CONCERN]` that won't clear), the held notes need resetting.
-Do the the "IT Crowd" fixit:
+A note already given is not delivered again at the same severity. If queued
+asides or the cooldown are in the way, reset the delivery state:
 
 ```
 /advisor off
 /advisor on
 ```
 
-This clears all held notes and starts fresh. Concerns and blockers are stored in 
-`$HERMES_HOME/advisor/sessions/` and survive agent restarts, so stale items can
-accumulate across sessions. The toggle is the surest reset.
+This clears every session's queued asides, cooldown and advice history.
+Earlier versions stored held notes under `$HERMES_HOME/advisor/sessions/`; that
+directory is no longer read and can be deleted.
 
 ## License
 
@@ -333,8 +345,8 @@ Same as pi-omplike-advisor and the original oh-my-pi advisor extension.
 ## Credits
 
 - **Petr Baudis (pasky)** — author of [pi-omplike-advisor](https://github.com/pasky/pi-omplike-advisor),
-  which inspired this port. The advisor system prompt, severity model, and
-  hold-and-reconfirm pattern are directly adapted from that work.
+  which inspired this port. The advisor system prompt and severity model are
+  directly adapted from that work.
 - **oh-my-pi** — the original advisor concept, built for the pi agent ecosystem
   by [Can Bölük (can1357)](https://github.com/can1357).
 - Author of this Hermes port: **Ljubomir Josifovski**.

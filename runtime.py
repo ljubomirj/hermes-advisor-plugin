@@ -1,6 +1,5 @@
 """Advisor runtime — turn tracking, state, review triggers."""
 
-import hashlib
 import json
 import logging
 import os
@@ -9,7 +8,7 @@ import threading
 from pathlib import Path
 
 from .advisor_prompt import ADVISOR_SYSTEM_PROMPT
-from .models import AdvisorState, Advice, Severity, TurnDelta
+from .models import AdvisorState, Advice, SessionAdvice, Severity, TurnDelta, parse_review
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +18,8 @@ WATCHDOG_FILENAME = "WATCHDOG.md"
 REVIEW_TIMEOUT_SECONDS = 90
 # Prefix of every injected advice message; turns it starts are not re-reviewed.
 ADVICE_HEADER = "\u25c6 Advisor review"
+# Prefix of the asides block attached to a session's next turn via pre_llm_call.
+ASIDE_HEADER = "\u25c6 Advisor notes (from the review of an earlier turn; weigh, don't blindly obey)"
 SHUTDOWN_GRACE_SECONDS = 1.0
 
 
@@ -35,11 +36,11 @@ class AdvisorRuntime:
         from hermes_constants import get_hermes_home
 
         self.state_file = get_hermes_home() / "advisor" / "state.json"
-        self.sessions_dir = self.state_file.parent / "sessions"
         self.legacy_state_file = Path(__file__).parent / "state.json"
         self._state_lock = threading.RLock()
         self.state = self._load_state()
-        self._session_states: dict[str, AdvisorState] = {}
+        # Per session ID: delivered-note dedupe, pending asides, concern cooldown.
+        self._sessions: dict[str, SessionAdvice] = {}
         # Per session ID, how many boundaries (/new, reset, finalize) it has
         # crossed. A review whose turn predates the latest boundary is dropped:
         # the gateway keeps a chat's route key across /new and would deliver it
@@ -78,88 +79,26 @@ class AdvisorRuntime:
 
         with self._state_lock:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
-            atomic_json_write(
-                self.state_file,
-                {
-                    **self.state.serialize(),
-                    "held_notes": [],
-                },
-                indent=2,
-                mode=0o600,
-            )
+            atomic_json_write(self.state_file, self.state.serialize(), indent=2, mode=0o600)
 
-    def _session_path(self, session_id: str) -> Path:
-        digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]
-        return self.sessions_dir / f"{digest}.json"
+    def _session(self, session_id: str) -> SessionAdvice:
+        """The session's delivery state; caller holds ``_state_lock``."""
+        session = self._sessions.get(session_id)
+        if session is None:
+            session = self._sessions[session_id] = SessionAdvice()
+        return session
 
-    def _session_state(self, session_id: str) -> AdvisorState:
-        key = session_id or "default"
+    # ── hook: start of each agent turn ───────────────────────────────────
+
+    def on_pre_llm_call(self, *, session_id: str = "", **_kwargs) -> dict | None:
+        """Attach pending asides to the session's turn as context; they start no turn of their own."""
         with self._state_lock:
-            existing = self._session_states.get(key)
-            if existing is not None:
-                return existing
-            try:
-                data = json.loads(self._session_path(key).read_text())
-                state = AdvisorState.deserialize(data)
-            except FileNotFoundError:
-                state = AdvisorState(enabled=True)
-            except (json.JSONDecodeError, OSError, TypeError, ValueError) as exc:
-                logger.warning("Advisor: could not load session state: %s", exc)
-                state = AdvisorState(enabled=True)
-            self._session_states[key] = state
-            return state
-
-    def _save_session_state(self, session_id: str, state: AdvisorState) -> None:
-        from utils import atomic_json_write
-
-        key = session_id or "default"
-        with self._state_lock:
-            path = self._session_path(key)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_json_write(
-                path,
-                {
-                    "session_id": key,
-                    "held_notes": state.held_notes,
-                },
-                indent=2,
-                mode=0o600,
-            )
-
-    def _held_count(self) -> int:
-        count = 0
-        for path in self.sessions_dir.glob("*.json"):
-            try:
-                data = json.loads(path.read_text())
-                count += len(data.get("held_notes") or [])
-            except (json.JSONDecodeError, OSError, TypeError) as exc:
-                logger.warning("Advisor: could not count held notes in %s: %s", path, exc)
-        return count
-
-    def _clear_held_notes(self) -> None:
-        from utils import atomic_json_write
-
-        with self._state_lock:
-            # Clear in-memory session states and track which disk files we cover
-            cleared_digests: set[str] = set()
-            for key, state in self._session_states.items():
-                state.held_notes = []
-                self._save_session_state(key, state)
-                cleared_digests.add(self._session_path(key).name)
-
-            # Catch orphaned session files not yet loaded into memory
-            for path in self.sessions_dir.glob("*.json"):
-                if path.name in cleared_digests:
-                    continue  # already handled above
-                try:
-                    atomic_json_write(
-                        path,
-                        {"session_id": "(migrated)", "held_notes": []},
-                        indent=2,
-                        mode=0o600,
-                    )
-                except (OSError, TypeError) as exc:
-                    logger.warning("Advisor: could not clear %s: %s", path, exc)
+            session = self._sessions.get(session_id or "default")
+            notes = session.take_asides() if session is not None else []
+        if not notes:
+            return None
+        logger.info("Advisor: attached %d aside(s) to session %s", len(notes), session_id)
+        return {"context": self._format_notes(ASIDE_HEADER, notes)}
 
     # ── hook: end of each agent turn ─────────────────────────────────────
 
@@ -177,13 +116,17 @@ class AdvisorRuntime:
 
         This is the Hermes equivalent of pi's ``turn_end`` hook.
         """
+        sid = session_id or "default"
         with self._state_lock:
             if not self.state.enabled:
                 return
-            turn_key = (session_id or "default", turn_id)
+            turn_key = (sid, turn_id)
             if turn_id and turn_key == self.last_turn_key:
                 return
             self.last_turn_key = turn_key
+            # Every completed primary turn counts toward the concern cooldown,
+            # including turns our own advice started.
+            self._session(sid).turn_completed()
         if os.environ.get(ADVISOR_NO_REVIEW):
             return
 
@@ -198,7 +141,6 @@ class AdvisorRuntime:
 
         from hermes_cli.plugin_session import session_key as current_session_key
 
-        sid = session_id or "default"
         with self._state_lock:
             generation = self._session_generations.get(sid, 0)
 
@@ -292,18 +234,25 @@ class AdvisorRuntime:
             return
         with self._state_lock:
             stale = self._session_generations.get(turn.session_id, 0) != turn.generation
+            if not stale:
+                session = self._session(turn.session_id)
+                interrupt = session.route(session.admit(advice_list), can_interrupt=bool(turn.session_key))
         if stale:
             logger.info(
                 "Advisor: dropped %d item(s) for turn %s: session %s ended before the review finished.",
                 len(advice_list), turn.turn_id, turn.session_id,
             )
             return
-        self._deliver_advice(advice_list, turn.session_key)
+        if interrupt and not self._deliver_advice(interrupt, turn.session_key):
+            with self._state_lock:
+                if self._session_generations.get(turn.session_id, 0) == turn.generation:
+                    self._session(turn.session_id).interrupt_failed(interrupt)
 
     def _cross_boundary(self, session_id: str | None) -> None:
         if session_id:
             with self._state_lock:
                 self._session_generations[session_id] = self._session_generations.get(session_id, 0) + 1
+                self._sessions.pop(session_id, None)
 
     def on_session_reset(self, *, old_session_id: str | None = None, **_kwargs) -> None:
         """Gateway /new: the chat keeps its route key under a new session ID."""
@@ -341,13 +290,12 @@ class AdvisorRuntime:
         with self._state_lock:
             if not self.state.enabled:
                 return []
-            review_state = self._session_state(session_id)
             messages = self._build_review_prompt(
                 user_message=user_message,
                 assistant_response=assistant_response,
                 conversation_history=conversation_history,
                 cwd=cwd,
-                review_state=review_state,
+                already_given=self._session(session_id).recent_notes(),
             )
             advisor_model = self.state.model
             advisor_provider = self.state.provider
@@ -369,9 +317,7 @@ class AdvisorRuntime:
         with self._state_lock:
             if not self.state.enabled:
                 return []
-            advice = review_state.parse_response(result.text)
-            self._save_session_state(session_id, review_state)
-            return advice
+        return parse_review(result.text)
 
     def _build_review_prompt(
         self,
@@ -380,7 +326,7 @@ class AdvisorRuntime:
         assistant_response: str,
         conversation_history: list,
         cwd: str,
-        review_state: AdvisorState | None = None,
+        already_given: list[tuple[str, Severity]],
     ) -> list[dict]:
         """Build the message list for the advisor model."""
 
@@ -400,13 +346,17 @@ class AdvisorRuntime:
             except OSError as exc:
                 logger.warning("Advisor: could not read %s: %s", watchdog_path, exc)
 
-        # Build the user content: reconfirm preamble + turn transcript
+        # Build the user content: advice already given + turn transcript
         user_content_parts = []
 
-        # Reconfirm preamble for held notes
-        preamble = (review_state or self.state).format_reconfirm_preamble()
-        if preamble:
-            user_content_parts.append(preamble)
+        # The reviewer is stateless: show what this session already received
+        if already_given:
+            items = "\n".join(f"- [{sev.value.upper()}] {note}" for note, sev in already_given)
+            user_content_parts.append(
+                "### Advice already given in this session\n\n"
+                "Do not repeat these. Re-raise one only at a higher severity, when the "
+                f"latest activity makes it worse.\n\n{items}\n\n---"
+            )
 
         # Format the conversation history as a readable turn transcript
         transcript = self._format_history(
@@ -508,7 +458,7 @@ class AdvisorRuntime:
 
     # ── deliver advice back to the conversation ──────────────────────────
 
-    def _deliver_advice(self, advice_list: list[Advice], session_key: str):
+    def _deliver_advice(self, advice_list: list[Advice], session_key: str) -> bool:
         """Inject advice into the reviewed session, addressed by its route key.
 
         Never injects key-less: from the worker thread the gateway would pick
@@ -516,20 +466,15 @@ class AdvisorRuntime:
         Needs ``plugins.entries.advisor.allow_gateway_injection: true``.
         """
         if not advice_list:
-            return
+            return False
         if not session_key:
             logger.warning(
                 "Advisor: %d item(s) not injected: the reviewed turn had no session key.",
                 len(advice_list),
             )
-            return
+            return False
 
-        lines = []
-        for a in advice_list:
-            lines.append(f"{a.tag()} {a.note}")
-
-        advisory_text = "\n".join(lines)
-        full_msg = f"{ADVICE_HEADER}\n\n{advisory_text}"
+        full_msg = self._format_notes(ADVICE_HEADER, advice_list)
 
         ok = self.ctx.inject_message(full_msg, role="user", session_key=session_key)
         if ok:
@@ -539,6 +484,11 @@ class AdvisorRuntime:
                 "Advisor: %d item(s) not injected into session %s (see the inject_message warning).",
                 len(advice_list), session_key,
             )
+        return ok
+
+    @staticmethod
+    def _format_notes(header: str, notes: list[Advice]) -> str:
+        return header + "\n\n" + "\n".join(f"{a.tag()} {a.note}" for a in notes)
 
     # ── interactive model selector ───────────────────────────────────────
 
@@ -608,8 +558,9 @@ class AdvisorRuntime:
 
         # ── off ──
         if head == "off":
-            self.state.enabled = False
-            self._clear_held_notes()
+            with self._state_lock:
+                self.state.enabled = False
+                self._sessions.clear()
             self._save_state()
             return "Advisor off."
 
@@ -674,12 +625,13 @@ class AdvisorRuntime:
         state = "enabled" if self.state.enabled else "disabled"
         model = self.state.model or "(inherit primary)"
         provider = self.state.provider or "(inherit primary)"
-        held = self._held_count()
+        with self._state_lock:
+            asides = sum(len(s.asides) for s in self._sessions.values())
         return (
             f"Advisor {state}.\n"
             f"  model:    {model}\n"
             f"  provider: {provider}\n"
-            f"  held:     {held}\n"
+            f"  asides:   {asides} waiting for their session's next turn\n"
             f"Usage: /advisor [on|off|status|config|model|provider|providers|models]"
         )
 

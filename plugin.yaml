@@ -5,6 +5,7 @@ author: Ljubomir Josifovski (ljubomirj) — based on original by Petr Baudis (pa
 license: MIT
 requires_hermes: ">=0.21"
 provides_hooks:
+  - pre_llm_call
   - post_llm_call
   - on_session_finalize
   - on_session_reset
