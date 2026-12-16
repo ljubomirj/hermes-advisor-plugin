@@ -23,8 +23,10 @@ def register(ctx):
     # Register the post_llm_call hook — fires once per turn at completion.
     # Kwargs include: turn_id, user_message, assistant_response,
     # conversation_history, model, session_id, task_id, platform.
+    ctx.register_hook("pre_llm_call", _on_pre_llm_call)
     ctx.register_hook("post_llm_call", _on_post_llm_call)
     ctx.register_hook("on_session_finalize", _on_session_finalize)
+    ctx.register_hook("on_session_reset", _on_session_reset)
 
     # Register the /advisor slash command
     ctx.register_command(
@@ -50,6 +52,14 @@ def register(ctx):
                 "enabled" if _runtime.state.enabled else "disabled")
 
 
+def _on_pre_llm_call(**kwargs):
+    """Hook: attach pending asides to the session's next turn."""
+    runtime = _get_runtime()
+    if runtime is None:
+        return None
+    return runtime.on_pre_llm_call(**kwargs)
+
+
 def _on_post_llm_call(**kwargs):
     """Hook: fires after each completed agent turn."""
     runtime = _get_runtime()
@@ -65,12 +75,23 @@ def _on_session_finalize(**kwargs):
         runtime.on_session_finalize(**kwargs)
 
 
-def _handle_advisor(args: str) -> str | None:
-    """Slash command handler for /advisor [on|off|status]."""
+def _on_session_reset(**kwargs):
+    """Drop late advice for the conversation /new just ended."""
+    runtime = _get_runtime()
+    if runtime is not None:
+        runtime.on_session_reset(**kwargs)
+
+
+def _handle_advisor(args: str, session_key: str = "") -> str | None:
+    """Slash command handler for /advisor [on|off|status].
+
+    ``session_key`` is passed by Hermes (keyword handlers get the calling
+    session) so ``/advisor test`` injects into the session that typed it.
+    """
     runtime = _get_runtime()
     if runtime is None:
         return "Advisor plugin not initialized."
-    return runtime.handle_command(args)
+    return runtime.handle_command(args, session_key)
 
 
 def _get_runtime() -> AdvisorRuntime | None:
